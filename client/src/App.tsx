@@ -88,9 +88,10 @@ import { PostcardHeader } from "./components/PostcardHeader";
 import { InkPaletteCard, type InkTextureMode } from "./components/InkPaletteCard";
 import { TracingSheetsCard } from "./components/TracingSheetsCard";
 import { NIB_SIZE_PRESETS, PencilCaseDock } from "./components/PencilCaseDock";
-import { ScrapbookDialog } from "./components/ScrapbookDialog";
+import { ScrapbookDialog, type ScrapbookFeedback } from "./components/ScrapbookDialog";
 
 const DRAFT_STORAGE_KEY = "inkframe-studio-draft-v1";
+const RECIPIENT_STORAGE_KEY = "inkframe-selected-recipient-v1";
 const MAX_UNDO = 25;
 const MAX_INK_LAYERS = 4;
 
@@ -306,7 +307,17 @@ export default function App() {
   const [spaceHeld, setSpaceHeld] = useState<boolean>(false);
 
   // Unified Drawing, Color & Riso Halftone State
-  const [selectedRecipient, setSelectedRecipient] = useState<string>("all");
+  const [selectedRecipient, setSelectedRecipient] = useState<string>(() => {
+    try {
+      const saved = localStorage.getItem(RECIPIENT_STORAGE_KEY);
+      return saved && saved.trim() ? saved.trim() : "all";
+    } catch {
+      return "all";
+    }
+  });
+  const [scrapbookResendTarget, setScrapbookResendTarget] = useState<string>("original");
+  const [scrapbookFeedback, setScrapbookFeedback] = useState<ScrapbookFeedback | null>(null);
+  const [draftRevision, setDraftRevision] = useState<number>(0);
   const [activeTool, setActiveTool] = useState<ToolMode>("pen");
   const [brushSize, setBrushSize] = useState<number>(7);
   const [penFeel, setPenFeel] = useState<"pen" | "pencil">("pen");
@@ -510,19 +521,37 @@ export default function App() {
   }, [inkLayers]);
 
   // Fetch state from server
-  const fetchState = useCallback(async () => {
+  const fetchState = useCallback(async (): Promise<SystemState | null> => {
     try {
-      const res = await fetch("/api/state");
+      const res = await fetch("/api/state", { cache: "no-store" });
       if (res.ok) {
         const data: SystemState = await res.json();
         setState(data);
+        return data;
       }
     } catch (err) {
       console.error("Failed to fetch state:", err);
     } finally {
       setIsLoading(false);
     }
+    return null;
   }, []);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(RECIPIENT_STORAGE_KEY, selectedRecipient);
+    } catch {
+      // Ignore storage error
+    }
+  }, [selectedRecipient]);
+
+  useEffect(() => {
+    if (!state?.devices?.length || selectedRecipient === "all") return;
+    const exists = state.devices.some((d) => d.device_id === selectedRecipient);
+    if (!exists) {
+      setSelectedRecipient("all");
+    }
+  }, [state, selectedRecipient]);
 
   useEffect(() => {
     fetchState();
@@ -626,6 +655,7 @@ export default function App() {
       redoStack.current = [];
       setCanUndo(undoStack.current.length > 1);
       setCanRedo(false);
+      setDraftRevision((v) => v + 1);
     },
     [cloneSnapshot]
   );
@@ -671,6 +701,7 @@ export default function App() {
     applySnapshot(previous);
     setCanUndo(undoStack.current.length > 1);
     setCanRedo(true);
+    setDraftRevision((v) => v + 1);
     setStatusAnnouncement("Undid last action");
   }, [applySnapshot]);
 
@@ -681,6 +712,7 @@ export default function App() {
     applySnapshot(next);
     setCanUndo(true);
     setCanRedo(redoStack.current.length > 0);
+    setDraftRevision((v) => v + 1);
     setStatusAnnouncement("Redid action");
   }, [applySnapshot]);
 
@@ -843,7 +875,7 @@ export default function App() {
   useEffect(() => {
     const timer = setTimeout(saveDraftToStorage, 750);
     return () => clearTimeout(timer);
-  }, [saveDraftToStorage, canUndo]);
+  }, [saveDraftToStorage, draftRevision]);
 
   // Render Background Photo Layer
   const renderBackgroundLayer = useCallback(() => {
@@ -2578,7 +2610,7 @@ export default function App() {
       const preSend = cloneSnapshot();
       const backgroundDataUrl =
         photosVisible && images.length > 0 && bgCanvasRef.current
-          ? bgCanvasRef.current.toDataURL("image/png")
+          ? bgCanvasRef.current.toDataURL("image/jpeg", 0.92)
           : null;
       const inkDataUrl = buildCompositeInkDataUrl();
 
@@ -2611,7 +2643,8 @@ export default function App() {
       }
 
       const result = await res.json();
-      await fetchState();
+      const latestState = await fetchState();
+      const latestDevices = latestState?.devices || state?.devices || [];
 
       preSendSnapshotRef.current = preSend;
       setCanRestoreSent(true);
@@ -2648,7 +2681,7 @@ export default function App() {
       });
 
       const targetIds: string[] = result.recipients || [];
-      const targetedDevices = (state?.devices || []).filter((d) =>
+      const targetedDevices = latestDevices.filter((d) =>
         targetIds.includes(d.device_id)
       );
       const wakeEstimates = targetedDevices
@@ -2657,10 +2690,10 @@ export default function App() {
       const minWake = wakeEstimates.length > 0 ? Math.min(...wakeEstimates) : null;
 
       const targetLabel =
-        selectedRecipient === "all"
+        targetIds.length > 1
           ? targetedDevices.length === 2
             ? "both desk frames"
-            : `all ${targetedDevices.length || state?.devices.length || ""} frames`
+            : `all ${targetedDevices.length || latestDevices.length || ""} frames`
           : targetedDevices[0]?.display_name || "the frame";
 
       const wakeText =
@@ -2690,30 +2723,52 @@ export default function App() {
   // Re-send Note
   const handleResend = async (noteId: string) => {
     setErrorBanner(null);
+    setScrapbookFeedback(null);
     try {
       const headers: Record<string, string> = { "Content-Type": "application/json" };
       if (pin) headers["X-Pin"] = pin;
 
+      const payload =
+        scrapbookResendTarget === "original" ? {} : { recipient: scrapbookResendTarget };
+
       const res = await fetch(`/api/notes/${noteId}/resend`, {
         method: "POST",
         headers,
-        body: JSON.stringify({ recipient: selectedRecipient }),
+        body: JSON.stringify(payload),
       });
 
       if (!res.ok) {
         const err = await res.json().catch(() => ({ error: "Failed to send postcard again" }));
-        setErrorBanner(err.error || "Invalid PIN or failed to send postcard again.");
+        const msg = err.error || "Invalid PIN or failed to send postcard again.";
+        setErrorBanner(msg);
+        setScrapbookFeedback({ type: "error", text: msg });
         return;
       }
 
-      await fetchState();
+      const data = await res.json();
+      const latestState = await fetchState();
+      const latestDevices = latestState?.devices || state?.devices || [];
+      const sentIds: string[] = Array.isArray(data.recipients) ? data.recipients : [];
+      const sentNames = sentIds.map((id) => {
+        const found = latestDevices.find((d) => d.device_id === id);
+        return found ? found.display_name.replace(" Desk Frame", "") : id;
+      });
+      const targetSummary =
+        sentNames.length === 0
+          ? formatRecipientFriendly(scrapbookResendTarget)
+          : sentNames.length === latestDevices.length && latestDevices.length === 2
+            ? "Both Frames"
+            : sentNames.join(" & ");
+
       setCanRestoreSent(false);
-      setSendSuccessBanner(
-        `Postcard queued again for ${formatRecipientFriendly(selectedRecipient)}!`
-      );
+      const msg = `Postcard queued again for ${targetSummary}!`;
+      setSendSuccessBanner(msg);
+      setScrapbookFeedback({ type: "success", text: msg });
     } catch (err) {
       console.error("Resend error:", err);
-      setErrorBanner("Failed to send postcard again.");
+      const msg = "Failed to send postcard again.";
+      setErrorBanner(msg);
+      setScrapbookFeedback({ type: "error", text: msg });
     }
   };
 
@@ -2817,10 +2872,13 @@ export default function App() {
   const handleSimulatePoll = async (deviceId: string, ifNoneMatch?: string | null) => {
     setSimulatingDevice(deviceId);
     setSimulationResult(null);
+    setErrorBanner(null);
     try {
+      const headers: Record<string, string> = { "Content-Type": "application/json" };
+      if (pin) headers["X-Pin"] = pin;
       const res = await fetch(`/api/devices/${deviceId}/simulate-poll`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers,
         body: JSON.stringify({
           ifNoneMatch,
           batteryPct: Math.floor(75 + Math.random() * 20),
@@ -2829,7 +2887,11 @@ export default function App() {
           humidityPct: 47.0,
         }),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setErrorBanner(data.error || data.statusText || "Failed to simulate frame poll.");
+        return;
+      }
       setSimulationResult({
         deviceId,
         text: `${data.statusText} (ETag: ${data.etag})`,
@@ -2837,6 +2899,7 @@ export default function App() {
       await fetchState();
     } catch (err) {
       console.error("Simulate poll failed:", err);
+      setErrorBanner("Network error while simulating frame poll.");
     } finally {
       setSimulatingDevice(null);
     }
@@ -2940,7 +3003,10 @@ export default function App() {
         showEInkPreview={showEInkPreview}
         onToggleEInkPreview={() => setShowEInkPreview((v) => !v)}
         notesCount={state?.notes.length || 0}
-        onOpenScrapbook={() => scrapbookDialogRef.current?.showModal()}
+        onOpenScrapbook={() => {
+          setScrapbookFeedback(null);
+          scrapbookDialogRef.current?.showModal();
+        }}
         devicesList={devicesList}
         onlineDevicesCount={onlineDevicesCount}
         onOpenAdmin={() => adminDialogRef.current?.showModal()}
@@ -2953,8 +3019,11 @@ export default function App() {
         onSendNote={handleSendNote}
       />
 
-      {/* Gentle Notifications */}
-      <div aria-live="polite" className="mx-auto w-full max-w-[1200px] px-3 pt-2 lg:px-5">
+      {/* Gentle Notifications (sticky below header so errors are never off-screen) */}
+      <div
+        aria-live="polite"
+        className="sticky top-[52px] z-20 mx-auto w-full max-w-[1200px] px-3 pt-2 lg:px-5"
+      >
         {errorBanner && (
           <div
             role="alert"
@@ -3423,7 +3492,11 @@ export default function App() {
       <ScrapbookDialog
         dialogRef={scrapbookDialogRef}
         notes={state?.notes || []}
-        selectedRecipientLabel={formatRecipientFriendly(selectedRecipient)}
+        devicesList={devicesList}
+        resendTarget={scrapbookResendTarget}
+        onChangeResendTarget={setScrapbookResendTarget}
+        resendFeedback={scrapbookFeedback}
+        onDismissResendFeedback={() => setScrapbookFeedback(null)}
         showHardwareLut={showHardwareLut}
         onToggleAllHardwareLut={() => {
           const anyOn = Object.values(showHardwareLut).some(Boolean);
@@ -3437,7 +3510,10 @@ export default function App() {
         onRemix={handleRemixNote}
         onResend={handleResend}
         onConfirmDelete={confirmDeleteNote}
-        onClose={() => closeTopLayer(scrapbookDialogRef.current)}
+        onClose={() => {
+          setScrapbookFeedback(null);
+          closeTopLayer(scrapbookDialogRef.current);
+        }}
       />
 
       {/* =====================================================================
@@ -3561,7 +3637,7 @@ export default function App() {
                           src={
                             device.active_note_id
                               ? `/api/notes/${device.active_note_id}/preview.png`
-                              : `/api/frame/${device.device_id}?t=${Date.now()}`
+                              : `/api/devices/${encodeURIComponent(device.device_id)}/welcome.png`
                           }
                           alt={`Active display on ${device.display_name}`}
                           width={800}

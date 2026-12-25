@@ -60,6 +60,16 @@ export const PostcardHeader: React.FC<PostcardHeaderProps> = ({
   const toolbarRef = useRef<HTMLDivElement | null>(null);
   useToolbarFocusGroup(toolbarRef);
 
+  const selectedDevice = devicesList.find((d) => d.device_id === selectedRecipient);
+  const sendTargetShort =
+    selectedRecipient === "all"
+      ? devicesList.length === 2
+        ? "Both"
+        : "All"
+      : selectedDevice
+        ? selectedDevice.display_name.replace(" Desk Frame", "")
+        : selectedRecipient;
+
   return (
     <header className="sticky top-0 z-30 border-b border-[var(--card-border)] bg-[#fffdf9]/95 px-3 py-1.5 backdrop-blur-sm lg:px-5">
       <div className="mx-auto flex max-w-[1200px] flex-wrap items-center justify-between gap-2">
@@ -210,6 +220,7 @@ export const PostcardHeader: React.FC<PostcardHeaderProps> = ({
             type="button"
             onClick={onSendNote}
             disabled={isSending}
+            title={`Send postcard to ${sendTargetShort}`}
             className="inline-flex min-h-[34px] items-center gap-1.5 rounded-xl bg-[#9e2a1f] px-3.5 py-1.5 text-xs font-extrabold text-white shadow-[0_3px_0_#6b1a12] transition hover:bg-[#8b241a] active:translate-y-[1px] disabled:opacity-60"
           >
             {isSending ? (
@@ -217,7 +228,7 @@ export const PostcardHeader: React.FC<PostcardHeaderProps> = ({
             ) : (
               <Send className="h-3.5 w-3.5" aria-hidden="true" />
             )}
-            <span>{isSending ? "Sending..." : "Send Postcard"}</span>
+            <span>{isSending ? "Sending..." : `Send to ${sendTargetShort}`}</span>
           </button>
         </div>
       </div>

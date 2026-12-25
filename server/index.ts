@@ -1,9 +1,39 @@
-import { createHash } from "node:crypto";
-import { existsSync, readFileSync, writeFileSync, unlinkSync } from "node:fs";
-import { join } from "node:path";
+import { createHash, randomBytes } from "node:crypto";
+import { existsSync, readFileSync, statSync, writeFileSync, unlinkSync } from "node:fs";
+import { join, resolve, sep } from "node:path";
 import { loadAppConfig, resolveTargetDeviceIds, type AppConfig } from "./config";
 import { AppDatabase, getDb } from "./db";
 import { renderHybridNote, renderWelcomeFrame, type DitherAlgorithm } from "./palette";
+
+const VALID_DITHER_ALGORITHMS = new Set<DitherAlgorithm>([
+  "floyd",
+  "atkinson",
+  "bayer",
+  "nearest",
+]);
+
+const FRAME_CACHE_CONTROL = "no-store, no-cache, must-revalidate";
+
+export interface AuditLogEntry {
+  ts: string;
+  event: "frame.poll" | "note.create" | "note.resend" | "note.delete";
+  [key: string]: unknown;
+}
+
+export interface ServerOptions {
+  log?: (entry: AuditLogEntry) => void;
+}
+
+function getClientIp(req: Request): string {
+  const forwarded = req.headers.get("x-forwarded-for");
+  if (forwarded) {
+    const first = forwarded.split(",")[0]?.trim();
+    if (first) return first;
+  }
+  const realIp = req.headers.get("x-real-ip")?.trim();
+  if (realIp) return realIp;
+  return "direct";
+}
 
 export function cleanEtag(etag?: string | null): string {
   if (!etag) return "";
@@ -13,6 +43,63 @@ export function cleanEtag(etag?: string | null): string {
     clean = clean.substring(1, clean.length - 1);
   }
   return clean;
+}
+
+export function matchesIfNoneMatch(headerValue: string | null, activeEtag: string): boolean {
+  if (!headerValue) return false;
+  const trimmed = headerValue.trim();
+  if (!trimmed) return false;
+  if (trimmed === "*") return true;
+  const target = cleanEtag(activeEtag);
+  return trimmed
+    .split(",")
+    .map((part) => cleanEtag(part))
+    .some((candidate) => candidate.length > 0 && candidate === target);
+}
+
+function parseFiniteHeaderNumber(raw: string | null): number | null {
+  if (raw === null) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const parsed = Number(trimmed);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+const RASTER_IMAGE_DATA_URL_PREFIX_RE =
+  /^data:image\/(png|jpeg|jpg|webp|gif|bmp|avif);base64,/i;
+
+function isValidImageDataUrl(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  const trimmed = value.trim();
+  const match = RASTER_IMAGE_DATA_URL_PREFIX_RE.exec(trimmed);
+  if (!match) return false;
+  return trimmed.length > match[0].length;
+}
+
+function parsePositiveFiniteNumber(value: unknown, fallback: number): number | null {
+  if (value === undefined) return fallback;
+  if (typeof value !== "number" && typeof value !== "string") return null;
+  if (typeof value === "string" && !value.trim()) return null;
+  const num = Number(value);
+  return Number.isFinite(num) && num > 0 ? num : null;
+}
+
+async function parseOptionalJsonObject(
+  req: Request
+): Promise<{ ok: true; body: Record<string, unknown> } | { ok: false }> {
+  const rawText = await req.text().catch(() => "");
+  if (!rawText.trim()) {
+    return { ok: true, body: {} };
+  }
+  try {
+    const parsed = JSON.parse(rawText);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { ok: false };
+    }
+    return { ok: true, body: parsed as Record<string, unknown> };
+  } catch {
+    return { ok: false };
+  }
 }
 
 function requirePin(
@@ -31,9 +118,28 @@ function requirePin(
   return null;
 }
 
-export function createServer(customConfig?: AppConfig, customDb?: AppDatabase) {
+export function createServer(
+  customConfig?: AppConfig,
+  customDb?: AppDatabase,
+  options?: ServerOptions
+) {
   const config = customConfig || loadAppConfig();
   const db = customDb || getDb();
+  const emitLog =
+    options?.log ??
+    (!customDb
+      ? (entry: AuditLogEntry) => {
+          console.log(`[inkframe] ${JSON.stringify(entry)}`);
+        }
+      : () => {});
+
+  const audit = (event: AuditLogEntry["event"], data: Record<string, unknown>) => {
+    emitLog({
+      ts: new Date().toISOString(),
+      event,
+      ...data,
+    });
+  };
 
   // Ensure configured devices are seeded into database
   db.syncDevices(config.devices);
@@ -46,8 +152,8 @@ export function createServer(customConfig?: AppConfig, customDb?: AppDatabase) {
       // CORS headers for local dev / cross-origin preview
       const corsHeaders = {
         "Access-Control-Allow-Origin": "*",
-        "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
-        "Access-Control-Allow-Headers": "Content-Type, Authorization, If-None-Match, X-Battery-Percentage, X-Battery-Voltage, X-Ambient-Temperature, X-Ambient-Humidity, X-Firmware-Version, X-Sleep-Duration, X-Pin",
+        "Access-Control-Allow-Methods": "GET, HEAD, POST, DELETE, OPTIONS",
+        "Access-Control-Allow-Headers": "Content-Type, Authorization, If-None-Match, X-Battery-Percentage, X-Battery-Voltage, X-Ambient-Temperature, X-Ambient-Humidity, X-Temperature, X-Humidity, X-Firmware-Version, X-Sleep-Duration, X-Pin",
       };
 
       if (req.method === "OPTIONS") {
@@ -71,15 +177,31 @@ export function createServer(customConfig?: AppConfig, customDb?: AppDatabase) {
       }
 
       // -----------------------------------------------------------------------
-      // 1. ESP32-PhotoFrame Polling Endpoint: GET /api/frame/:deviceId
+      // 1. ESP32-PhotoFrame Polling Endpoint: GET/HEAD /api/frame/:deviceId
       // -----------------------------------------------------------------------
-      if (req.method === "GET" && url.pathname.startsWith("/api/frame/")) {
+      if ((req.method === "GET" || req.method === "HEAD") && url.pathname.startsWith("/api/frame/")) {
+        const isHead = req.method === "HEAD";
         const rawDeviceId = url.pathname.replace("/api/frame/", "").trim();
-        const deviceId = decodeURIComponent(rawDeviceId);
+        let deviceId: string;
+        try {
+          deviceId = decodeURIComponent(rawDeviceId);
+        } catch {
+          return new Response(isHead ? null : "Bad Request: malformed device_id encoding", {
+            status: 400,
+            headers: corsHeaders,
+          });
+        }
         const device = db.getDevice(deviceId);
 
         if (!device) {
-          return new Response(`Unknown device_id: ${deviceId}`, {
+          audit("frame.poll", {
+            method: req.method,
+            deviceId,
+            clientIp: getClientIp(req),
+            userAgent: req.headers.get("user-agent") || null,
+            status: 404,
+          });
+          return new Response(isHead ? null : `Unknown device_id: ${deviceId}`, {
             status: 404,
             headers: corsHeaders,
           });
@@ -94,7 +216,14 @@ export function createServer(customConfig?: AppConfig, customDb?: AppDatabase) {
           const providedToken = bearerMatch ? bearerMatch[1].trim() : queryToken.trim();
 
           if (providedToken !== expectedToken) {
-            return new Response("Unauthorized: invalid device token", {
+            audit("frame.poll", {
+              method: req.method,
+              deviceId: device.device_id,
+              clientIp: getClientIp(req),
+              userAgent: req.headers.get("user-agent") || null,
+              status: 401,
+            });
+            return new Response(isHead ? null : "Unauthorized: invalid device token", {
               status: 401,
               headers: {
                 ...corsHeaders,
@@ -105,72 +234,88 @@ export function createServer(customConfig?: AppConfig, customDb?: AppDatabase) {
         }
 
         // Ingest telemetry headers sent by aitjcize/esp32-photoframe firmware
-        const rawBattPct = req.headers.get("x-battery-percentage");
-        const rawBattMv = req.headers.get("x-battery-voltage");
-        const rawTempC = req.headers.get("x-ambient-temperature");
-        const rawHumPct = req.headers.get("x-ambient-humidity");
+        const rawBattPct = parseFiniteHeaderNumber(req.headers.get("x-battery-percentage"));
+        const rawBattMv = parseFiniteHeaderNumber(req.headers.get("x-battery-voltage"));
+        const rawTempC = parseFiniteHeaderNumber(
+          req.headers.get("x-ambient-temperature") ?? req.headers.get("x-temperature")
+        );
+        const rawHumPct = parseFiniteHeaderNumber(
+          req.headers.get("x-ambient-humidity") ?? req.headers.get("x-humidity")
+        );
         const rawFwVer = req.headers.get("x-firmware-version");
-        const rawSleepDur = req.headers.get("x-sleep-duration");
+        const rawSleepDur = parseFiniteHeaderNumber(req.headers.get("x-sleep-duration"));
 
-        let batteryPct: number | null = null;
-        if (rawBattPct !== null) {
-          const parsed = Number(rawBattPct);
-          // Omit -1 as firmware sends -1 when running on USB without battery
-          if (!isNaN(parsed) && parsed >= 0) {
-            batteryPct = parsed;
-          }
-        }
+        // Omit -1 as firmware sends -1 when running on USB without battery
+        const batteryPct = rawBattPct !== null && rawBattPct >= 0 ? rawBattPct : null;
 
-        let batteryMv: number | null = null;
-        if (rawBattMv !== null) {
-          const parsed = Number(rawBattMv);
-          if (!isNaN(parsed) && parsed > 0) {
-            // Normalize volts (e.g. 4.12) to millivolts (4120)
-            batteryMv = parsed < 20 ? Math.round(parsed * 1000) : Math.round(parsed);
-          }
-        }
+        // Normalize volts (e.g. 4.12) to millivolts (4120)
+        const batteryMv =
+          rawBattMv !== null && rawBattMv > 0
+            ? rawBattMv < 20
+              ? Math.round(rawBattMv * 1000)
+              : Math.round(rawBattMv)
+            : null;
 
         db.updateDeviceTelemetry(device.device_id, {
           batteryPct,
           batteryMv,
-          temperatureC: rawTempC !== null && !isNaN(Number(rawTempC)) ? Number(rawTempC) : null,
-          humidityPct: rawHumPct !== null && !isNaN(Number(rawHumPct)) ? Number(rawHumPct) : null,
-          firmwareVersion: rawFwVer ? rawFwVer.trim() : null,
-          sleepDurationS: rawSleepDur !== null && !isNaN(Number(rawSleepDur)) ? Number(rawSleepDur) : null,
+          temperatureC: rawTempC,
+          humidityPct: rawHumPct,
+          firmwareVersion: rawFwVer && rawFwVer.trim() ? rawFwVer.trim() : null,
+          sleepDurationS: rawSleepDur !== null && rawSleepDur >= 0 ? rawSleepDur : null,
         });
 
-        // Determine current ETag
-        const activeEtag = device.active_etag || `"e6-welcome-${device.device_id}"`;
+        // Verify whether active note PNG actually exists before determining effective ETag
+        const welcomeEtag = `"e6-welcome-${device.device_id}"`;
+        const devicePngPath = device.active_note_id
+          ? join(db.notesDir, `${device.active_note_id}-device.png`)
+          : null;
+        const activeNote = device.active_note_id ? db.getNote(device.active_note_id) : null;
+        const resolvedNoteEtag = device.active_etag || activeNote?.etag || null;
+        const hasActiveNoteFile = Boolean(
+          devicePngPath && resolvedNoteEtag && existsSync(devicePngPath)
+        );
+        const activeEtag =
+          hasActiveNoteFile && resolvedNoteEtag ? resolvedNoteEtag : welcomeEtag;
 
         // Check incoming If-None-Match caching header -> 304 saves battery & panel flash
         const clientEtag = req.headers.get("if-none-match");
-        if (clientEtag && cleanEtag(clientEtag) === cleanEtag(activeEtag)) {
+        const pollLogBase = {
+          method: req.method,
+          deviceId: device.device_id,
+          clientIp: getClientIp(req),
+          userAgent: req.headers.get("user-agent") || null,
+          firmwareVersion: rawFwVer && rawFwVer.trim() ? rawFwVer.trim() : null,
+          activeNoteId: hasActiveNoteFile ? device.active_note_id : null,
+          ifNoneMatch: clientEtag,
+          activeEtag,
+        };
+        if (matchesIfNoneMatch(clientEtag, activeEtag)) {
+          audit("frame.poll", { ...pollLogBase, status: 304, bytes: 0 });
           return new Response(null, {
             status: 304,
             headers: {
               ...corsHeaders,
               ETag: activeEtag,
-              "Cache-Control": "no-cache",
+              "Cache-Control": FRAME_CACHE_CONTROL,
             },
           });
         }
 
-        // If an active note is queued, serve its device PNG
-        if (device.active_note_id) {
-          const devicePngPath = join(db.notesDir, `${device.active_note_id}-device.png`);
-          if (existsSync(devicePngPath)) {
-            const imgBytes = readFileSync(devicePngPath);
-            return new Response(imgBytes, {
-              status: 200,
-              headers: {
-                ...corsHeaders,
-                "Content-Type": "image/png",
-                "Content-Length": String(imgBytes.byteLength),
-                ETag: activeEtag,
-                "Cache-Control": "no-cache",
-              },
-            });
-          }
+        // If an active note is queued and present on disk, serve its device PNG
+        if (hasActiveNoteFile && devicePngPath) {
+          const imgBytes = readFileSync(devicePngPath);
+          audit("frame.poll", { ...pollLogBase, status: 200, bytes: imgBytes.byteLength });
+          return new Response(isHead ? null : imgBytes, {
+            status: 200,
+            headers: {
+              ...corsHeaders,
+              "Content-Type": "image/png",
+              "Content-Length": String(imgBytes.byteLength),
+              ETag: activeEtag,
+              "Cache-Control": FRAME_CACHE_CONTROL,
+            },
+          });
         }
 
         // Otherwise, serve or generate the first-boot welcome card
@@ -181,13 +326,62 @@ export function createServer(customConfig?: AppConfig, customDb?: AppDatabase) {
         }
 
         const welcomeBytes = readFileSync(welcomePath);
+        audit("frame.poll", {
+          ...pollLogBase,
+          activeNoteId: null,
+          activeEtag: welcomeEtag,
+          status: 200,
+          bytes: welcomeBytes.byteLength,
+          welcome: true,
+        });
+        return new Response(isHead ? null : welcomeBytes, {
+          status: 200,
+          headers: {
+            ...corsHeaders,
+            "Content-Type": "image/png",
+            "Content-Length": String(welcomeBytes.byteLength),
+            ETag: welcomeEtag,
+            "Cache-Control": FRAME_CACHE_CONTROL,
+          },
+        });
+      }
+
+      // Read-only welcome preview for Web UI (does not stamp device last_check_in)
+      if (
+        req.method === "GET" &&
+        url.pathname.match(/^\/api\/devices\/[^/]+\/welcome\.png$/)
+      ) {
+        const rawDeviceId = url.pathname.split("/")[3];
+        let deviceId: string;
+        try {
+          deviceId = decodeURIComponent(rawDeviceId);
+        } catch {
+          return new Response("Bad Request: malformed device_id encoding", {
+            status: 400,
+            headers: corsHeaders,
+          });
+        }
+        const device = db.getDevice(deviceId);
+        if (!device) {
+          return new Response(`Unknown device_id: ${deviceId}`, {
+            status: 404,
+            headers: corsHeaders,
+          });
+        }
+
+        const welcomePreviewPath = join(db.dataDir, `welcome-${device.device_id}-preview.png`);
+        if (!existsSync(welcomePreviewPath)) {
+          const welcome = renderWelcomeFrame(device.display_name, device.device_id);
+          writeFileSync(welcomePreviewPath, welcome.previewPngBuffer);
+        }
+
+        const welcomeBytes = readFileSync(welcomePreviewPath);
         return new Response(welcomeBytes, {
           status: 200,
           headers: {
             ...corsHeaders,
             "Content-Type": "image/png",
             "Content-Length": String(welcomeBytes.byteLength),
-            ETag: activeEtag,
             "Cache-Control": "no-cache",
           },
         });
@@ -201,21 +395,19 @@ export function createServer(customConfig?: AppConfig, customDb?: AppDatabase) {
         if (pinError) return pinError;
 
         const body = await req.json().catch(() => null);
-        if (!body) {
+        if (!body || typeof body !== "object" || Array.isArray(body)) {
           return Response.json({ error: "Invalid JSON body" }, { status: 400, headers: corsHeaders });
         }
 
-        const {
-          recipient,
-          recipients,
-          sender = "Anonymous",
-          caption = "",
-          backgroundDataUrl = null,
-          inkDataUrl,
-          ditherAlgorithm = "floyd",
-          exposure = 1.05,
-          contrast = 1.15,
-        } = body;
+        const rawSender = body.sender;
+        const rawCaption = body.caption;
+        const sender = typeof rawSender === "string" ? rawSender : "Anonymous";
+        const caption = typeof rawCaption === "string" ? rawCaption : "";
+        const backgroundDataUrl = body.backgroundDataUrl ?? null;
+        const inkDataUrl = body.inkDataUrl ?? null;
+        const ditherAlgorithm = body.ditherAlgorithm ?? "floyd";
+        const exposure = body.exposure;
+        const contrast = body.contrast;
 
         if (!inkDataUrl && !backgroundDataUrl) {
           return Response.json(
@@ -224,41 +416,142 @@ export function createServer(customConfig?: AppConfig, customDb?: AppDatabase) {
           );
         }
 
-        // Render dual-layer hybrid note
-        const { devicePngBuffer, previewPngBuffer } = await renderHybridNote({
-          backgroundDataUrl,
-          inkDataUrl,
-          ditherAlgorithm: ditherAlgorithm as DitherAlgorithm,
-          exposure: Number(exposure),
-          contrast: Number(contrast),
-        });
+        if (
+          inkDataUrl !== null &&
+          inkDataUrl !== "" &&
+          !isValidImageDataUrl(inkDataUrl)
+        ) {
+          return Response.json(
+            { error: "inkDataUrl must be a valid base64 image data URL" },
+            { status: 400, headers: corsHeaders }
+          );
+        }
 
-        // Compute deterministic content hash & ETag
-        const hash = createHash("sha256").update(devicePngBuffer).digest("hex").slice(0, 10);
-        const noteId = `${Date.now()}-${hash}`;
-        const etag = `"e6-${hash}"`;
+        if (
+          backgroundDataUrl !== null &&
+          backgroundDataUrl !== "" &&
+          !isValidImageDataUrl(backgroundDataUrl)
+        ) {
+          return Response.json(
+            { error: "backgroundDataUrl must be a valid base64 image data URL" },
+            { status: 400, headers: corsHeaders }
+          );
+        }
 
-        writeFileSync(join(db.notesDir, `${noteId}-device.png`), devicePngBuffer);
-        writeFileSync(join(db.notesDir, `${noteId}-preview.png`), previewPngBuffer);
+        if (
+          typeof ditherAlgorithm !== "string" ||
+          !VALID_DITHER_ALGORITHMS.has(ditherAlgorithm as DitherAlgorithm)
+        ) {
+          return Response.json(
+            { error: `Invalid ditherAlgorithm: ${String(ditherAlgorithm)}` },
+            { status: 400, headers: corsHeaders }
+          );
+        }
 
-        // Resolve target devices
-        const targetInput = recipients || recipient || "all";
+        const parsedExposure = parsePositiveFiniteNumber(exposure, 1.05);
+        const parsedContrast = parsePositiveFiniteNumber(contrast, 1.15);
+        if (parsedExposure === null || parsedContrast === null) {
+          return Response.json(
+            { error: "exposure and contrast must be positive finite numbers" },
+            { status: 400, headers: corsHeaders }
+          );
+        }
+
+        // Validate and resolve target devices before rendering or writing files
+        const hasExplicitRecipients =
+          Object.prototype.hasOwnProperty.call(body, "recipients") && body.recipients !== undefined;
+        const hasExplicitRecipient =
+          Object.prototype.hasOwnProperty.call(body, "recipient") && body.recipient !== undefined;
+        const targetInput = hasExplicitRecipients
+          ? body.recipients
+          : hasExplicitRecipient
+            ? body.recipient
+            : "all";
         const targetDeviceIds = resolveTargetDeviceIds(targetInput, config.devices);
 
-        db.insertNote({
-          id: noteId,
-          sender,
-          recipient: Array.isArray(targetInput) ? targetInput.join(", ") : String(targetInput),
-          recipients: targetDeviceIds,
-          caption,
-          etag,
-          ditherAlgo: ditherAlgorithm,
-        });
-
-        // Update active notes for all targeted devices
-        for (const devId of targetDeviceIds) {
-          db.setDeviceActiveNote(devId, noteId, etag);
+        if (targetDeviceIds.length === 0) {
+          audit("note.create", {
+            clientIp: getClientIp(req),
+            userAgent: req.headers.get("user-agent") || null,
+            rawRecipient: targetInput,
+            targetDeviceIds: [],
+            status: 400,
+            error: "invalid_recipient",
+          });
+          return Response.json(
+            { error: "Invalid, ambiguous, or unknown recipient device" },
+            { status: 400, headers: corsHeaders }
+          );
         }
+
+        const normalizedBg =
+          typeof backgroundDataUrl === "string" && backgroundDataUrl.trim()
+            ? backgroundDataUrl.trim()
+            : null;
+        const normalizedInk =
+          typeof inkDataUrl === "string" && inkDataUrl.trim() ? inkDataUrl.trim() : null;
+
+        // Render dual-layer hybrid note
+        let devicePngBuffer: Buffer;
+        let previewPngBuffer: Buffer;
+        try {
+          const rendered = await renderHybridNote({
+            backgroundDataUrl: normalizedBg,
+            inkDataUrl: normalizedInk,
+            ditherAlgorithm: ditherAlgorithm as DitherAlgorithm,
+            exposure: parsedExposure,
+            contrast: parsedContrast,
+          });
+          devicePngBuffer = rendered.devicePngBuffer;
+          previewPngBuffer = rendered.previewPngBuffer;
+        } catch {
+          return Response.json(
+            { error: "Failed to decode or render image data" },
+            { status: 400, headers: corsHeaders }
+          );
+        }
+
+        // Compute deterministic content ETag and collision-free note ID
+        const hash = createHash("sha256").update(devicePngBuffer).digest("hex").slice(0, 10);
+        const uniqueSuffix = randomBytes(3).toString("hex");
+        const noteId = `${Date.now()}-${uniqueSuffix}-${hash}`;
+        const etag = `"e6-${hash}"`;
+
+        const devPath = join(db.notesDir, `${noteId}-device.png`);
+        const prevPath = join(db.notesDir, `${noteId}-preview.png`);
+        writeFileSync(devPath, devicePngBuffer);
+        writeFileSync(prevPath, previewPngBuffer);
+
+        try {
+          db.insertNoteAndAssignDevices(
+            {
+              id: noteId,
+              sender,
+              recipient: Array.isArray(targetInput) ? targetInput.join(", ") : String(targetInput),
+              recipients: targetDeviceIds,
+              caption,
+              etag,
+              ditherAlgo: ditherAlgorithm,
+            },
+            targetDeviceIds
+          );
+        } catch (err) {
+          if (existsSync(devPath)) unlinkSync(devPath);
+          if (existsSync(prevPath)) unlinkSync(prevPath);
+          throw err;
+        }
+
+        audit("note.create", {
+          clientIp: getClientIp(req),
+          userAgent: req.headers.get("user-agent") || null,
+          rawRecipient: targetInput,
+          targetDeviceIds,
+          noteId,
+          etag,
+          inkBytes: normalizedInk ? normalizedInk.length : 0,
+          bgBytes: normalizedBg ? normalizedBg.length : 0,
+          status: 200,
+        });
 
         return Response.json(
           {
@@ -286,13 +579,70 @@ export function createServer(customConfig?: AppConfig, customDb?: AppDatabase) {
           return Response.json({ error: "Note not found" }, { status: 404, headers: corsHeaders });
         }
 
-        const body = await req.json().catch(() => ({}));
-        const targetInput = body?.recipients || body?.recipient || JSON.parse(note.recipients_json || "[]");
+        const devicePngPath = join(db.notesDir, `${note.id}-device.png`);
+        if (!existsSync(devicePngPath)) {
+          return Response.json(
+            { error: "Note image file not found on disk" },
+            { status: 404, headers: corsHeaders }
+          );
+        }
+
+        const parsedBody = await parseOptionalJsonObject(req);
+        if (!parsedBody.ok) {
+          return Response.json(
+            { error: "Invalid JSON body" },
+            { status: 400, headers: corsHeaders }
+          );
+        }
+        const body = parsedBody.body;
+
+        const hasExplicitRecipients =
+          Object.prototype.hasOwnProperty.call(body, "recipients") && body.recipients !== undefined;
+        const hasExplicitRecipient =
+          Object.prototype.hasOwnProperty.call(body, "recipient") && body.recipient !== undefined;
+
+        let defaultRecipients: unknown = [];
+        if (!hasExplicitRecipients && !hasExplicitRecipient) {
+          try {
+            defaultRecipients = JSON.parse(note.recipients_json || "[]");
+          } catch {
+            defaultRecipients = [];
+          }
+        }
+
+        const targetInput = hasExplicitRecipients
+          ? (body.recipients as string | string[] | undefined)
+          : hasExplicitRecipient
+            ? (body.recipient as string | string[] | undefined)
+            : (defaultRecipients as string | string[] | undefined);
         const targetDeviceIds = resolveTargetDeviceIds(targetInput, config.devices);
 
-        for (const devId of targetDeviceIds) {
-          db.setDeviceActiveNote(devId, note.id, note.etag);
+        if (targetDeviceIds.length === 0) {
+          audit("note.create", {
+            clientIp: getClientIp(req),
+            userAgent: req.headers.get("user-agent") || null,
+            rawRecipient: targetInput,
+            targetDeviceIds: [],
+            status: 400,
+            error: "invalid_recipient",
+          });
+          return Response.json(
+            { error: "Invalid, ambiguous, or unknown recipient device" },
+            { status: 400, headers: corsHeaders }
+          );
         }
+
+        db.assignNoteToDevices(note.id, note.etag, targetDeviceIds);
+
+        audit("note.resend", {
+          clientIp: getClientIp(req),
+          userAgent: req.headers.get("user-agent") || null,
+          noteId: note.id,
+          rawRecipient: targetInput,
+          targetDeviceIds,
+          etag: note.etag,
+          status: 200,
+        });
 
         return Response.json(
           {
@@ -313,12 +663,21 @@ export function createServer(customConfig?: AppConfig, customDb?: AppDatabase) {
         if (pinError) return pinError;
 
         const noteId = url.pathname.split("/")[3];
-        db.deleteNote(noteId);
+        const deleted = db.deleteNote(noteId);
+        if (!deleted) {
+          return Response.json({ error: "Note not found" }, { status: 404, headers: corsHeaders });
+        }
 
         const devP = join(db.notesDir, `${noteId}-device.png`);
         const prvP = join(db.notesDir, `${noteId}-preview.png`);
         if (existsSync(devP)) unlinkSync(devP);
         if (existsSync(prvP)) unlinkSync(prvP);
+
+        audit("note.delete", {
+          clientIp: getClientIp(req),
+          noteId,
+          status: 200,
+        });
 
         return Response.json({ ok: true, deleted: noteId }, { headers: corsHeaders });
       }
@@ -350,40 +709,91 @@ export function createServer(customConfig?: AppConfig, customDb?: AppDatabase) {
       // 6. Simulate Frame Check-In: POST /api/devices/:deviceId/simulate-poll
       // -----------------------------------------------------------------------
       if (req.method === "POST" && url.pathname.match(/^\/api\/devices\/[^/]+\/simulate-poll$/)) {
-        const deviceId = url.pathname.split("/")[3];
-        const body = (await req.json().catch(() => ({}))) || {};
+        const pinError = requirePin(req, config.webPin, corsHeaders);
+        if (pinError) return pinError;
+
+        const rawDeviceId = url.pathname.split("/")[3];
+        let deviceId: string;
+        try {
+          deviceId = decodeURIComponent(rawDeviceId);
+        } catch {
+          return Response.json(
+            { error: "Malformed device_id encoding" },
+            { status: 400, headers: corsHeaders }
+          );
+        }
+
+        const device = db.getDevice(deviceId);
+        if (!device) {
+          return Response.json(
+            {
+              simulated: true,
+              status: 404,
+              statusText: "404 Not Found (Unknown device)",
+              etag: null,
+            },
+            { status: 404, headers: corsHeaders }
+          );
+        }
+
+        const parsedBody = await parseOptionalJsonObject(req);
+        if (!parsedBody.ok) {
+          return Response.json(
+            { error: "Invalid JSON body" },
+            { status: 400, headers: corsHeaders }
+          );
+        }
+        const body = parsedBody.body;
 
         const simulatedHeaders: Record<string, string> = {
           "x-battery-percentage": String(body.batteryPct ?? 88),
-          "x-battery-voltage": String(body.batteryMv ? body.batteryMv / 1000 : 4.05),
+          "x-battery-voltage": String(
+            typeof body.batteryMv === "number" ? body.batteryMv / 1000 : 4.05
+          ),
           "x-ambient-temperature": String(body.temperatureC ?? 21.8),
           "x-ambient-humidity": String(body.humidityPct ?? 48.2),
           "x-firmware-version": String(body.firmwareVersion ?? "v2.1.0"),
           "x-sleep-duration": String(body.sleepDurationS ?? 900),
         };
 
-        if (body.ifNoneMatch) {
-          simulatedHeaders["if-none-match"] = body.ifNoneMatch;
+        const expectedToken = device.token || config.globalFrameToken;
+        const pollHeaders: Record<string, string> = { ...simulatedHeaders };
+        if (expectedToken) {
+          pollHeaders["authorization"] = `Bearer ${expectedToken}`;
         }
 
-        const pollReq = new Request(`http://localhost:${config.port}/api/frame/${deviceId}`, {
-          method: "GET",
-          headers: simulatedHeaders,
-        });
+        if (typeof body.ifNoneMatch === "string" && body.ifNoneMatch) {
+          simulatedHeaders["if-none-match"] = body.ifNoneMatch;
+          pollHeaders["if-none-match"] = body.ifNoneMatch;
+        }
+
+        const pollReq = new Request(
+          `http://localhost:${config.port}/api/frame/${encodeURIComponent(device.device_id)}`,
+          {
+            method: "GET",
+            headers: pollHeaders,
+          }
+        );
 
         const pollRes = await server.fetch(pollReq);
         const etag = pollRes.headers.get("etag");
         const status = pollRes.status;
+        const statusText =
+          status === 304
+            ? "304 Not Modified"
+            : status === 200
+              ? "200 OK (Image Refreshed)"
+              : `${status} Error`;
 
         return Response.json(
           {
             simulated: true,
             status,
-            statusText: status === 304 ? "304 Not Modified" : "200 OK (Image Refreshed)",
+            statusText,
             etag,
             headersSent: simulatedHeaders,
           },
-          { headers: corsHeaders }
+          { status: status >= 400 ? status : 200, headers: corsHeaders }
         );
       }
 
@@ -407,23 +817,39 @@ export function createServer(customConfig?: AppConfig, customDb?: AppDatabase) {
               webPinRequired: Boolean(config.webPin),
             },
           },
-          { headers: corsHeaders }
+          {
+            headers: {
+              ...corsHeaders,
+              "Cache-Control": "no-store",
+            },
+          }
+        );
+      }
+
+      // Unmatched /api/* routes return JSON 404 rather than SPA HTML
+      if (url.pathname === "/api" || url.pathname.startsWith("/api/")) {
+        return Response.json(
+          { error: `Not found: ${req.method} ${url.pathname}` },
+          { status: 404, headers: corsHeaders }
         );
       }
 
       // -----------------------------------------------------------------------
       // 8. Static Web UI Files (dist/client/)
       // -----------------------------------------------------------------------
-      const staticDir = join(process.cwd(), "dist/client");
-      let filePath = join(staticDir, url.pathname === "/" ? "index.html" : url.pathname.slice(1));
+      const staticDir = resolve(process.cwd(), "dist/client");
+      const relativePath = url.pathname === "/" ? "index.html" : url.pathname.replace(/^\/+/, "");
+      const filePath = resolve(staticDir, relativePath);
+      const isInsideStaticDir =
+        filePath === staticDir || filePath.startsWith(`${staticDir}${sep}`);
 
-      if (existsSync(filePath)) {
+      if (isInsideStaticDir && existsSync(filePath) && statSync(filePath).isFile()) {
         return new Response(Bun.file(filePath));
       }
 
       // Fallback for SPA routing if index.html exists
       const indexPath = join(staticDir, "index.html");
-      if (existsSync(indexPath)) {
+      if (existsSync(indexPath) && statSync(indexPath).isFile()) {
         return new Response(Bun.file(indexPath));
       }
 

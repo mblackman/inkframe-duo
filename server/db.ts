@@ -52,6 +52,7 @@ export class AppDatabase {
     const dbPath = join(dataDir, "inkframe.sqlite");
     this.db = new Database(dbPath, { create: true });
     this.db.exec("PRAGMA journal_mode = WAL;");
+    this.db.exec("PRAGMA foreign_keys = ON;");
     this.initTables();
   }
 
@@ -94,18 +95,29 @@ export class AppDatabase {
       ON CONFLICT(device_id) DO UPDATE SET
         display_name = excluded.display_name,
         sort_order = excluded.sort_order,
-        token = COALESCE(excluded.token, devices.token)
+        token = excluded.token
     `);
 
-    for (const d of configuredDevices) {
-      upsert.run({
-        $id: d.id,
-        $name: d.name,
-        $sortOrder: d.sortOrder,
-        $token: d.token ?? null,
-        $activeEtag: `"e6-welcome-${d.id}"`,
-      });
-    }
+    const tx = this.db.transaction((devices: DeviceConfig[]) => {
+      for (const d of devices) {
+        upsert.run({
+          $id: d.id,
+          $name: d.name,
+          $sortOrder: d.sortOrder,
+          $token: d.token ?? null,
+          $activeEtag: `"e6-welcome-${d.id}"`,
+        });
+      }
+
+      if (devices.length > 0) {
+        const placeholders = devices.map(() => "?").join(", ");
+        this.db
+          .prepare(`DELETE FROM devices WHERE LOWER(device_id) NOT IN (${placeholders})`)
+          .run(...devices.map((d) => d.id.toLowerCase()));
+      }
+    });
+
+    tx(configuredDevices);
   }
 
   public getAllDevices(): DeviceRecord[] {
@@ -188,7 +200,7 @@ export class AppDatabase {
 
   public getRecentNotes(limit = 50): NoteRecord[] {
     return this.db
-      .query("SELECT * FROM notes ORDER BY created_at DESC LIMIT $limit")
+      .query("SELECT * FROM notes ORDER BY created_at DESC, rowid DESC LIMIT $limit")
       .all({ $limit: limit }) as NoteRecord[];
   }
 
@@ -200,8 +212,52 @@ export class AppDatabase {
     );
   }
 
-  public deleteNote(id: string) {
-    this.db.prepare("DELETE FROM notes WHERE id = $id").run({ $id: id });
+  public deleteNote(id: string): boolean {
+    const clearDevices = this.db.prepare(`
+      UPDATE devices
+      SET active_note_id = NULL,
+          active_etag = '"e6-welcome-' || device_id || '"'
+      WHERE active_note_id = $id
+    `);
+    const removeNote = this.db.prepare("DELETE FROM notes WHERE id = $id");
+
+    const tx = this.db.transaction((noteId: string) => {
+      clearDevices.run({ $id: noteId });
+      const result = removeNote.run({ $id: noteId });
+      return result.changes > 0;
+    });
+
+    return tx(id);
+  }
+
+  public assignNoteToDevices(noteId: string, etag: string, targetDeviceIds: string[]) {
+    const tx = this.db.transaction(() => {
+      for (const devId of targetDeviceIds) {
+        this.setDeviceActiveNote(devId, noteId, etag);
+      }
+    });
+    tx();
+  }
+
+  public insertNoteAndAssignDevices(
+    note: {
+      id: string;
+      sender?: string;
+      recipient: string;
+      recipients: string[];
+      caption?: string;
+      etag: string;
+      ditherAlgo: string;
+    },
+    targetDeviceIds: string[]
+  ) {
+    const tx = this.db.transaction(() => {
+      this.insertNote(note);
+      for (const devId of targetDeviceIds) {
+        this.setDeviceActiveNote(devId, note.id, note.etag);
+      }
+    });
+    tx();
   }
 
   public close() {

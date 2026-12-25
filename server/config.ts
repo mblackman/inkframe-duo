@@ -52,19 +52,32 @@ export function parseDevicesConfig(rawConfig?: string, globalToken?: string): De
   if (result.length === 0) {
     const entries = trimmed.split(",").map((s) => s.trim()).filter(Boolean);
     entries.forEach((entry, index) => {
-      // Format: "id:Display Name[:token]"
+      // Format: "id:Display Name[:token]" (tokens may themselves contain colons)
       const parts = entry.split(":");
       const id = parts[0]?.trim().toLowerCase();
       if (!id) return;
       const name = parts[1]?.trim() || id;
-      const token = parts[2]?.trim() || globalToken || undefined;
+      const token = parts.slice(2).join(":").trim() || globalToken || undefined;
       result.push({ id, name, token, sortOrder: index });
     });
   }
 
-  return result.length > 0
-    ? result
-    : fallbackDevices.map((d) => ({ ...d, token: globalToken || undefined }));
+  if (result.length === 0) {
+    return fallbackDevices.map((d) => ({ ...d, token: globalToken || undefined }));
+  }
+
+  // Deduplicate by device ID while preserving first-seen sort order
+  const deduped = new Map<string, DeviceConfig>();
+  for (const dev of result) {
+    const existing = deduped.get(dev.id);
+    if (existing) {
+      deduped.set(dev.id, { ...dev, sortOrder: existing.sortOrder });
+    } else {
+      deduped.set(dev.id, { ...dev, sortOrder: deduped.size });
+    }
+  }
+
+  return Array.from(deduped.values());
 }
 
 export function resolveTargetDeviceIds(
@@ -72,16 +85,33 @@ export function resolveTargetDeviceIds(
   configuredDevices: DeviceConfig[]
 ): string[] {
   const allIds = configuredDevices.map((d) => d.id);
-  if (!target || target === "all" || target === "both") {
+  if (target === undefined) {
     return allIds;
   }
 
+  if (typeof target === "string") {
+    const trimmed = target.trim().toLowerCase();
+    if (!trimmed) return [];
+    if (trimmed === "all" || trimmed === "both") {
+      return allIds;
+    }
+  }
+
   const requested = Array.isArray(target) ? target : [target];
+  if (requested.length === 0) {
+    return [];
+  }
+
   const matched = new Set<string>();
 
   for (const rawReq of requested) {
-    const req = String(rawReq).trim().toLowerCase();
-    if (!req) continue;
+    if (typeof rawReq !== "string") {
+      return [];
+    }
+    const req = rawReq.trim().toLowerCase();
+    if (!req) {
+      return [];
+    }
 
     if (req === "all" || req === "both") {
       allIds.forEach((id) => matched.add(id));
@@ -95,23 +125,22 @@ export function resolveTargetDeviceIds(
       continue;
     }
 
-    // Match short alias: e.g. "wife" matches "frame-wife", "matt" matches "frame-matt"
-    const bySubstr = configuredDevices.find(
+    // Match unambiguous short alias: e.g. "wife" matches "frame-wife", "matt" matches "frame-matt"
+    const substrMatches = configuredDevices.filter(
       (d) =>
         d.id.toLowerCase().includes(req) ||
-        d.name.toLowerCase().includes(req) ||
-        req.includes(d.id.toLowerCase())
+        d.name.toLowerCase().includes(req)
     );
-    if (bySubstr) {
-      matched.add(bySubstr.id);
+    if (substrMatches.length === 1) {
+      matched.add(substrMatches[0].id);
       continue;
     }
 
-    // If still not matched, preserve as given (might be a newly added device id)
-    matched.add(req);
+    // Reject unknown or ambiguous recipients atomically
+    return [];
   }
 
-  return matched.size > 0 ? Array.from(matched) : allIds;
+  return Array.from(matched);
 }
 
 export function loadAppConfig(env: Record<string, string | undefined> = process.env): AppConfig {

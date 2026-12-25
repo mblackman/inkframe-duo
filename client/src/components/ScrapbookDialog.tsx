@@ -1,11 +1,20 @@
 import React from "react";
-import { BookOpen, Cpu, Reply, RotateCcw, Sparkles, Trash2, X } from "lucide-react";
-import type { NoteItem } from "../types";
+import { AlertCircle, BookOpen, CheckCircle2, Cpu, Reply, RotateCcw, Sparkles, Trash2, X } from "lucide-react";
+import type { DeviceItem, NoteItem } from "../types";
+
+export interface ScrapbookFeedback {
+  type: "success" | "error";
+  text: string;
+}
 
 export interface ScrapbookDialogProps {
   dialogRef: React.RefObject<HTMLDialogElement>;
   notes: NoteItem[];
-  selectedRecipientLabel: string;
+  devicesList: DeviceItem[];
+  resendTarget: string;
+  onChangeResendTarget: (val: string) => void;
+  resendFeedback: ScrapbookFeedback | null;
+  onDismissResendFeedback: () => void;
   showHardwareLut: Record<string, boolean>;
   onToggleAllHardwareLut: () => void;
   formatRecipientFriendly: (recipient: string) => string;
@@ -15,10 +24,20 @@ export interface ScrapbookDialogProps {
   onClose: () => void;
 }
 
+function parseSqliteUtcDate(iso: string): Date {
+  const normalized = iso.includes("T") ? iso : `${iso.replace(" ", "T")}Z`;
+  const ms = Date.parse(normalized);
+  return Number.isNaN(ms) ? new Date(iso) : new Date(ms);
+}
+
 export const ScrapbookDialog: React.FC<ScrapbookDialogProps> = ({
   dialogRef,
   notes,
-  selectedRecipientLabel,
+  devicesList,
+  resendTarget,
+  onChangeResendTarget,
+  resendFeedback,
+  onDismissResendFeedback,
   showHardwareLut,
   onToggleAllHardwareLut,
   formatRecipientFriendly,
@@ -28,6 +47,10 @@ export const ScrapbookDialog: React.FC<ScrapbookDialogProps> = ({
   onClose,
 }) => {
   const anyHardwareLut = Object.values(showHardwareLut).some(Boolean);
+  const resendSummaryLabel =
+    resendTarget === "original"
+      ? "each postcard's original frame"
+      : formatRecipientFriendly(resendTarget);
 
   return (
     <dialog
@@ -50,13 +73,33 @@ export const ScrapbookDialog: React.FC<ScrapbookDialogProps> = ({
               Postcard Scrapbook ({notes.length})
             </h2>
             <p className="text-[11px] text-[#6b6359]">
-              Remix any keepsake onto your desk to draw a reply, or send again to{" "}
-              {selectedRecipientLabel}
+              Remix any keepsake onto your desk, or send again to {resendSummaryLabel}
             </p>
           </div>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          {notes.length > 0 && (
+            <label className="inline-flex items-center gap-1.5 text-xs font-bold text-stone-700">
+              <span className="text-[11px] text-[#6b6359]">Send Again to:</span>
+              <select
+                aria-label="Scrapbook resend target"
+                value={resendTarget}
+                onChange={(e) => onChangeResendTarget(e.target.value)}
+                className="min-h-[32px] rounded-xl border border-[var(--card-border)] bg-white px-2.5 py-1 text-xs font-bold text-stone-800 shadow-sm"
+              >
+                <option value="original">Original Frame</option>
+                <option value="all">
+                  {devicesList.length === 2 ? "Both Frames" : "All Frames"}
+                </option>
+                {devicesList.map((d) => (
+                  <option key={d.device_id} value={d.device_id}>
+                    {d.display_name.replace(" Desk Frame", "")}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
           {notes.length > 0 && (
             <button
               type="button"
@@ -84,11 +127,42 @@ export const ScrapbookDialog: React.FC<ScrapbookDialogProps> = ({
       </div>
 
       <div className="max-h-[76vh] overflow-y-auto bg-[#faf6ef] p-5">
+        {resendFeedback && (
+          <div
+            role={resendFeedback.type === "error" ? "alert" : "status"}
+            className={`mb-4 flex items-center justify-between gap-2 rounded-2xl border-2 px-3.5 py-2 text-xs font-bold shadow-sm ${
+              resendFeedback.type === "error"
+                ? "border-rose-200 bg-rose-50 text-rose-800"
+                : "border-emerald-200 bg-emerald-50 text-emerald-900"
+            }`}
+          >
+            <span className="flex items-center gap-1.5">
+              {resendFeedback.type === "error" ? (
+                <AlertCircle className="h-4 w-4 shrink-0" aria-hidden="true" />
+              ) : (
+                <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600" aria-hidden="true" />
+              )}
+              <span>{resendFeedback.text}</span>
+            </span>
+            <button
+              type="button"
+              onClick={onDismissResendFeedback}
+              aria-label="Dismiss notification"
+              className="rounded-lg p-1 hover:bg-black/5"
+            >
+              <X className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+          </div>
+        )}
         {notes.length > 0 ? (
           <ul role="list" className="grid grid-cols-1 gap-5 sm:grid-cols-2 lg:grid-cols-3">
             {notes.map((note) => {
               const showTheoretical = showHardwareLut[note.id] ?? false;
-              const noteDate = new Date(note.created_at);
+              const noteDate = parseSqliteUtcDate(note.created_at);
+              const effectiveTargetLabel =
+                resendTarget === "original"
+                  ? formatRecipientFriendly(note.recipient)
+                  : formatRecipientFriendly(resendTarget);
 
               return (
                 <li
@@ -154,8 +228,8 @@ export const ScrapbookDialog: React.FC<ScrapbookDialogProps> = ({
                       <button
                         type="button"
                         onClick={() => onResend(note.id)}
-                        title={`Send again to ${selectedRecipientLabel}`}
-                        aria-label={`Send postcard again to ${selectedRecipientLabel}`}
+                        title={`Send again to ${effectiveTargetLabel}`}
+                        aria-label={`Send postcard again to ${effectiveTargetLabel}`}
                         className="inline-flex min-h-[28px] items-center gap-1 rounded-lg border border-[var(--card-border)] bg-[#faf6ef] px-2 py-1 text-[11px] font-bold text-stone-800 hover:bg-[#f0e8d9]"
                       >
                         <RotateCcw className="h-3 w-3" aria-hidden="true" />
